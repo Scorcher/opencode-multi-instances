@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+#
+# opencode-instance — manage isolated opencode instances.
+#
+# One tool, many instances. An instance is nothing but a *config directory*
+# (see README "The config directory"); this tool never hardcodes anything about
+# a specific instance — everything is derived from the --config path.
+#
+# Subcommands:
+#   init      [--config <dir>]            interactively create a new config dir
+#   install   --config <dir>             create runtime dirs + ~/.local/bin wrapper
+#   update    --config <dir>             alias of install (idempotent)
+#   uninstall --config <dir> [--purge]   remove the wrapper (--purge: runtime too)
+#   run       --config <dir> -- <args…>  launch opencode isolated (what the wrapper calls)
+
+set -euo pipefail
+
+# --- TOOL_DIR: resolve this tool's own location first, use it everywhere ------
+# Follows symlinks so it works whether invoked directly or via a PATH wrapper.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+    dir="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$dir/$SOURCE"
+done
+BIN_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+TOOL_DIR="$(cd "$BIN_DIR/.." && pwd)"
+
+err() { printf 'opencode-instance: %s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+info() { printf '  %s\n' "$*"; }
+
+usage() {
+    cat >&2 <<EOF
+usage: opencode-instance <command> [options]
+
+  init      [--config <dir>]             interactively create a new config dir
+  install   --config <dir>              runtime dirs + ~/.local/bin wrapper
+  update    --config <dir>              alias of install (idempotent)
+  uninstall --config <dir> [--purge]    remove wrapper (--purge: delete runtime)
+  run       --config <dir> -- <args…>   launch opencode isolated
+EOF
+    exit 2
+}
+
+# Parse a leading "--config <dir>"; sets CONFIG_DIR (absolute) and shifts.
+# Remaining args are left in REST (array).
+parse_config() {
+    CONFIG_DIR=""
+    REST=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config) CONFIG_DIR="${2:-}"; shift 2 || die "--config needs a path" ;;
+            --config=*) CONFIG_DIR="${1#--config=}"; shift ;;
+            --) shift; REST+=("$@"); break ;;
+            *) REST+=("$1"); shift ;;
+        esac
+    done
+    [ -n "$CONFIG_DIR" ] || die "missing --config <dir>"
+    CONFIG_DIR="$(cd "$CONFIG_DIR" 2>/dev/null && pwd)" \
+        || die "config dir not found: $CONFIG_DIR"
+    [ -f "$CONFIG_DIR/instance.conf" ] \
+        || die "no instance.conf in $CONFIG_DIR (run 'opencode-instance init')"
+}
+
+load_conf() {
+    # shellcheck disable=SC1090
+    source "$CONFIG_DIR/instance.conf"
+    [ -f "$CONFIG_DIR/instance.conf.local" ] && source "$CONFIG_DIR/instance.conf.local"
+    : "${INSTANCE_NAME:?instance.conf must set INSTANCE_NAME}"
+    : "${WRAPPER_NAME:?instance.conf must set WRAPPER_NAME}"
+    : "${OPENCODE_BIN:?instance.conf must set OPENCODE_BIN}"
+    : "${INSTANCE_HOME:?instance.conf must set INSTANCE_HOME}"
+    : "${KEYCHAIN_SERVICE:?instance.conf must set KEYCHAIN_SERVICE}"
+}
+
+# --- age key in the macOS login Keychain -------------------------------------
+# promptless read via the /usr/bin/security ACL set at write time.
+keychain_get() {
+    security find-generic-password -a "$USER" -s "$1" -w 2>/dev/null || true
+}
+
+# Generate an age keypair if the Keychain has none for $KEYCHAIN_SERVICE.
+# Stores the PRIVATE key in the Keychain, prints the PUBLIC recipient.
+ensure_age_key() {
+    local service="$1" existing pub tmp
+    existing="$(keychain_get "$service")"
+    if [ -n "$existing" ]; then
+        printf '%s' "$existing" | age-keygen -y 2>/dev/null
+        return 0
+    fi
+    command -v age-keygen >/dev/null 2>&1 || die "age-keygen not found (brew install age)"
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' RETURN
+    age-keygen -o "$tmp" >/dev/null 2>&1
+    pub="$(grep 'public key:' "$tmp" | sed 's/.*public key: //')"
+    security add-generic-password \
+        -a "$USER" -s "$service" \
+        -w "$(grep '^AGE-SECRET-KEY' "$tmp")" \
+        -T /usr/bin/security -U
+    printf '%s' "$pub"
+}
+
+# =============================================================================
+# init
+# =============================================================================
+cmd_init() {
+    local config_dir=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --config) config_dir="${2:-}"; shift 2 ;;
+            --config=*) config_dir="${1#--config=}"; shift ;;
+            *) die "init: unexpected argument '$1'" ;;
+        esac
+    done
+
+    # prompt with a default; echoes the chosen answer
+    ask() {
+        local prompt="$1" default="${2:-}" ans
+        if [ -n "$default" ]; then
+            read -r -p "$prompt [$default]: " ans
+            printf '%s' "${ans:-$default}"
+        else
+            read -r -p "$prompt: " ans
+            printf '%s' "$ans"
+        fi
+    }
+
+    echo "Create a new opencode instance config"
+    echo "====================================="
+
+    local instance_name wrapper_name opencode_bin proxy_url proxy_no_proxy
+    local instance_home keychain_service default_bin
+
+    instance_name="$(ask 'INSTANCE_NAME (short id, e.g. mts)')"
+    [ -n "$instance_name" ] || die "INSTANCE_NAME is required"
+
+    wrapper_name="$(ask 'WRAPPER_NAME (command on PATH)' "${instance_name}-opencode")"
+
+    default_bin="$(command -v opencode || true)"
+    if [ -z "$default_bin" ]; then
+        err "opencode not on PATH; enter its full path."
+    fi
+    opencode_bin="$(ask 'OPENCODE_BIN (path to real opencode)' "$default_bin")"
+    [ -n "$opencode_bin" ] || die "OPENCODE_BIN is required"
+
+    proxy_url="$(ask 'PROXY_URL (empty = no proxy)' '')"
+    proxy_no_proxy="$(ask 'PROXY_NO_PROXY' 'localhost,127.0.0.1')"
+
+    instance_home="$(ask 'INSTANCE_HOME (runtime state, outside the repo)' \
+        "$HOME/.local/share/opencode-instances/$instance_name")"
+    keychain_service="$(ask 'KEYCHAIN_SERVICE (age key name in Keychain)' \
+        "${instance_name}-opencode-age-key")"
+
+    # Where to create the config dir.
+    [ -n "$config_dir" ] || config_dir="$(ask 'Config dir to create' "./config")"
+    mkdir -p "$config_dir/opencode"
+    config_dir="$(cd "$config_dir" && pwd)"
+    [ -f "$config_dir/instance.conf" ] \
+        && die "refusing to overwrite existing $config_dir/instance.conf"
+
+    # instance.conf
+    cat > "$config_dir/instance.conf" <<EOF
+# instance.conf — single source of truth for this opencode instance.
+# Sourced by the opencode-multi-instances tool. Shell syntax.
+
+INSTANCE_NAME="$instance_name"
+WRAPPER_NAME="$wrapper_name"
+OPENCODE_BIN="$opencode_bin"
+
+# Runtime state (sessions, DB, cache, logs) — outside this repo.
+INSTANCE_HOME="$instance_home"
+
+# Corporate proxy. Empty PROXY_URL disables proxying.
+PROXY_URL="$proxy_url"
+PROXY_NO_PROXY="$proxy_no_proxy"
+
+# age private key is read from the login Keychain under this service name.
+KEYCHAIN_SERVICE="$keychain_service"
+EOF
+
+    # vars.env — plaintext, committed, injected at launch.
+    cat > "$config_dir/vars.env" <<'EOF'
+# vars.env — NON-SECRET environment variables injected into opencode at launch.
+# Committed in clear. Reference them from opencode/opencode.json as {env:NAME}.
+# Secrets go in secrets.sops.env instead.
+#
+# EXAMPLE_SETTING=value
+EOF
+
+    # Minimal opencode config.
+    [ -f "$config_dir/opencode/opencode.json" ] || cat > "$config_dir/opencode/opencode.json" <<'EOF'
+{
+  "$schema": "https://opencode.ai/config.json"
+}
+EOF
+
+    # .gitignore — config dir is the repo root; paths have no config/ prefix.
+    cat > "$config_dir/.gitignore" <<'EOF'
+# Machine-local overrides.
+instance.conf.local
+
+# Runtime files opencode writes into XDG_CONFIG_HOME/opencode.
+opencode/service.json
+opencode/auth.json
+opencode/tui.json
+opencode/node_modules/
+opencode/bun.lock
+opencode/package-lock.json
+
+# Accidental plaintext secrets.
+*.enc
+*.tmp-plain
+.env
+EOF
+
+    # Encryption key + .sops.yaml + empty encrypted secrets file.
+    echo
+    info "Setting up encryption (Keychain service: $keychain_service)"
+    local pub
+    pub="$(ensure_age_key "$keychain_service")"
+    [ -n "$pub" ] || die "could not obtain age public key"
+    cat > "$config_dir/.sops.yaml" <<EOF
+# SOPS creation rules. The age value is the PUBLIC recipient; the matching
+# private key lives in the macOS login Keychain (service "$keychain_service").
+creation_rules:
+  - path_regex: secrets\\.sops\\.env\$
+    age: "$pub"
+EOF
+
+    if [ ! -f "$config_dir/secrets.sops.env" ]; then
+        ( cd "$config_dir" \
+          && printf '' | SOPS_AGE_RECIPIENTS="$pub" \
+             sops encrypt --input-type dotenv --output-type dotenv /dev/stdin \
+             > secrets.sops.env )
+        info "Created empty secrets.sops.env"
+    fi
+
+    echo
+    echo "Created config dir: $config_dir"
+    echo "Next: opencode-instance install --config \"$config_dir\""
+}
+
+# =============================================================================
+# install / update
+# =============================================================================
+cmd_install() {
+    parse_config "$@"
+    load_conf
+
+    local launcher="$TOOL_DIR/bin/opencode-instance"
+    local wrapper_path="$HOME/.local/bin/$WRAPPER_NAME"
+
+    echo "Installing opencode instance '$INSTANCE_NAME'"
+    echo "============================================="
+    info "Config dir:   $CONFIG_DIR"
+    info "Runtime home: $INSTANCE_HOME"
+    mkdir -p "$INSTANCE_HOME/data" "$INSTANCE_HOME/cache" "$INSTANCE_HOME/state"
+
+    if [ ! -x "$OPENCODE_BIN" ]; then
+        err "OPENCODE_BIN not found or not executable: $OPENCODE_BIN"
+        err "   Fix OPENCODE_BIN in instance.conf(.local)."
+    fi
+
+    mkdir -p "$(dirname "$wrapper_path")"
+    if [ -e "$wrapper_path" ] && [ ! -f "$wrapper_path" ]; then
+        die "$wrapper_path exists and is not a regular file; refusing to overwrite."
+    fi
+    cat > "$wrapper_path" <<EOF
+#!/usr/bin/env bash
+# Generated by opencode-instance install — do not edit.
+# Tool:   $launcher
+# Config: $CONFIG_DIR
+exec "$launcher" run --config "$CONFIG_DIR" -- "\$@"
+EOF
+    chmod +x "$wrapper_path"
+    info "Wrapper: $wrapper_path"
+
+    echo
+    echo "Done. Launch with: $WRAPPER_NAME"
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) ;;
+        *) echo "Note: ~/.local/bin is not on PATH; add it to use '$WRAPPER_NAME'." ;;
+    esac
+}
+
+# =============================================================================
+# uninstall
+# =============================================================================
+cmd_uninstall() {
+    parse_config "$@"
+    load_conf
+
+    local purge=false
+    for a in "${REST[@]:-}"; do
+        [ "$a" = "--purge" ] && purge=true
+    done
+
+    local wrapper_path="$HOME/.local/bin/$WRAPPER_NAME"
+    if [ -f "$wrapper_path" ]; then
+        rm -f "$wrapper_path"
+        echo "Removed wrapper: $wrapper_path"
+    else
+        echo "No wrapper at: $wrapper_path"
+    fi
+
+    if [ "$purge" = true ]; then
+        if [ -d "$INSTANCE_HOME" ]; then
+            rm -rf "$INSTANCE_HOME"
+            echo "Purged runtime home: $INSTANCE_HOME"
+        fi
+    else
+        echo "Kept runtime home: $INSTANCE_HOME (use --purge to delete)"
+    fi
+}
+
+# =============================================================================
+# run — what the generated wrapper execs
+# =============================================================================
+cmd_run() {
+    parse_config "$@"
+    load_conf
+
+    # Isolated XDG dirs: config is the repo, mutable state lives under INSTANCE_HOME.
+    export XDG_CONFIG_HOME="$CONFIG_DIR"
+    export XDG_DATA_HOME="$INSTANCE_HOME/data"
+    export XDG_CACHE_HOME="$INSTANCE_HOME/cache"
+    export XDG_STATE_HOME="$INSTANCE_HOME/state"
+    mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+
+    # Proxy.
+    if [ -n "${PROXY_URL:-}" ]; then
+        export HTTP_PROXY="$PROXY_URL" http_proxy="$PROXY_URL"
+        export HTTPS_PROXY="$PROXY_URL" https_proxy="$PROXY_URL"
+        export NO_PROXY="${PROXY_NO_PROXY:-localhost,127.0.0.1}" no_proxy="$NO_PROXY"
+    fi
+
+    # 1) Non-secret plaintext vars.
+    if [ -f "$CONFIG_DIR/vars.env" ]; then
+        set -a
+        # shellcheck disable=SC1091
+        source "$CONFIG_DIR/vars.env"
+        set +a
+    fi
+
+    # 2) Secrets injected last (override vars.env on name clash), then exec opencode.
+    local secrets_file="$CONFIG_DIR/secrets.sops.env"
+    if [ -f "$secrets_file" ]; then
+        command -v sops >/dev/null 2>&1 || die "sops not installed (brew install sops)"
+        if [ -z "${SOPS_AGE_KEY:-}" ] && [ -z "${SOPS_AGE_KEY_FILE:-}" ]; then
+            local key; key="$(keychain_get "$KEYCHAIN_SERVICE")"
+            [ -n "$key" ] && export SOPS_AGE_KEY="$key"
+        fi
+        # sops exec-env runs the command via `sh -c` as a single string (argv
+        # form is unsupported as of sops 3.13.x), so quote it safely with %q.
+        local cmd; cmd="$(printf '%q ' "$OPENCODE_BIN" "${REST[@]}")"
+        exec sops exec-env --same-process "$secrets_file" "$cmd"
+    fi
+
+    exec "$OPENCODE_BIN" "${REST[@]}"
+}
+
+# =============================================================================
+main() {
+    [ $# -ge 1 ] || usage
+    local cmd="$1"; shift
+    case "$cmd" in
+        init) cmd_init "$@" ;;
+        install|update) cmd_install "$@" ;;
+        uninstall) cmd_uninstall "$@" ;;
+        run) cmd_run "$@" ;;
+        -h|--help|help) usage ;;
+        *) die "unknown command '$cmd' (try --help)" ;;
+    esac
+}
+
+main "$@"
