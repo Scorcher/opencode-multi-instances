@@ -124,7 +124,7 @@ This creates the runtime directories and installs a thin wrapper at
 dir) and just execs `opencode-instance run`. Then, from any project directory:
 
 ```sh
-<WRAPPER_NAME>          # e.g. mts-opencode
+<WRAPPER_NAME>          # e.g. personal-opencode, work-opencode
 ```
 
 To change launch behaviour, edit this tool or the instance's `instance.conf`,
@@ -197,6 +197,6 @@ plus a real `opencode` binary on `PATH` (or set `OPENCODE_BIN`).
 Orca has a hardcoded two-slot opencode registry (`opencode`, `opencode2`); it
 does not scan `PATH` for arbitrary `opencode*` names. Point a slot at an
 instance's wrapper via Orca's per-agent command override
-(`agentCmdOverrides`, e.g. `{ "opencode": "mts-opencode" }`) in Settings →
+(`agentCmdOverrides`, e.g. `{ "opencode": "work-opencode" }`) in Settings →
 Agents. A second instance uses the `opencode2` slot. See the instance repo's
 own notes for the exact wiring.

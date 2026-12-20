@@ -132,7 +132,7 @@ cmd_init() {
     local instance_name wrapper_name opencode_bin proxy_url proxy_no_proxy
     local instance_home keychain_service default_bin
 
-    instance_name="$(ask 'INSTANCE_NAME (short id, e.g. mts)')"
+    instance_name="$(ask 'INSTANCE_NAME (short id, e.g. personal, work)')"
     [ -n "$instance_name" ] || die "INSTANCE_NAME is required"
 
     wrapper_name="$(ask 'WRAPPER_NAME (command on PATH)' "${instance_name}-opencode")"
