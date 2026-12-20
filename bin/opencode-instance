@@ -83,20 +83,22 @@ keychain_get() {
 # Generate an age keypair if the Keychain has none for $KEYCHAIN_SERVICE.
 # Stores the PRIVATE key in the Keychain, prints the PUBLIC recipient.
 ensure_age_key() {
-    local service="$1" existing pub tmp
+    local service="$1" existing keyfile pub sec
     existing="$(keychain_get "$service")"
     if [ -n "$existing" ]; then
         printf '%s' "$existing" | age-keygen -y 2>/dev/null
         return 0
     fi
     command -v age-keygen >/dev/null 2>&1 || die "age-keygen not found (brew install age)"
-    tmp="$(mktemp)"
-    trap 'rm -f "$tmp"' RETURN
-    age-keygen -o "$tmp" >/dev/null 2>&1
-    pub="$(grep 'public key:' "$tmp" | sed 's/.*public key: //')"
+    # Keep the keypair in memory: `age-keygen -o` refuses to write an existing
+    # file, so a mktemp path cannot be used as the output.
+    keyfile="$(age-keygen 2>/dev/null)" || die "age-keygen failed"
+    pub="$(printf '%s\n' "$keyfile" | sed -n 's/.*public key: //p')"
+    sec="$(printf '%s\n' "$keyfile" | grep '^AGE-SECRET-KEY')"
+    [ -n "$pub" ] && [ -n "$sec" ] || die "age-keygen produced no keypair"
     security add-generic-password \
         -a "$USER" -s "$service" \
-        -w "$(grep '^AGE-SECRET-KEY' "$tmp")" \
+        -w "$sec" \
         -T /usr/bin/security -U
     printf '%s' "$pub"
 }
