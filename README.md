@@ -24,6 +24,13 @@ The launcher overrides them so an instance never touches the default locations:
 `INSTANCE_HOME` (default `~/.local/share/opencode-instances/<name>`) holds all
 mutable runtime state, outside the config repo, so git only ever tracks config.
 
+XDG dirs alone are not enough: opencode's background server picks its port from
+the *release channel* (49374 for `latest`), so every instance would try to bind
+the same one and all but the first fail with *"Managed service port … already
+in use"*. `install` therefore pins each instance to its own `SERVICE_PORT` via
+`opencode service set port`, stored in `<config-dir>/opencode/service.json`
+(git-ignored). Instances on the same port still collide — keep them distinct.
+
 ## The config directory
 
 An instance *is* a config directory. Everything the tool needs is derived from
@@ -107,6 +114,7 @@ to accept):
 | `PROXY_URL`        | *(empty = no proxy)*                                 |
 | `PROXY_NO_PROXY`   | `localhost,127.0.0.1`                                |
 | `INSTANCE_HOME`    | `~/.local/share/opencode-instances/<INSTANCE_NAME>` |
+| `SERVICE_PORT`     | derived from `INSTANCE_NAME` (50000–59999)           |
 | `KEYCHAIN_SERVICE` | `<INSTANCE_NAME>-opencode-age-key`                   |
 
 It then scaffolds the config dir, **generates an age keypair if none exists**
@@ -119,9 +127,10 @@ It then scaffolds the config dir, **generates an age keypair if none exists**
 opencode-instance install --config ~/path/to/myinstance/config
 ```
 
-This creates the runtime directories and installs a thin wrapper at
-`~/.local/bin/<WRAPPER_NAME>` that bakes in both paths (this tool + the config
-dir) and just execs `opencode-instance run`. Then, from any project directory:
+This creates the runtime directories, pins the instance's background server to
+`SERVICE_PORT`, and installs a thin wrapper at `~/.local/bin/<WRAPPER_NAME>`
+that bakes in both paths (this tool + the config dir) and just execs
+`opencode-instance run`. Then, from any project directory:
 
 ```sh
 <WRAPPER_NAME>          # e.g. personal-opencode, work-opencode
@@ -191,6 +200,10 @@ brew install sops age
 ```
 
 plus a real `opencode` binary on `PATH` (or set `OPENCODE_BIN`).
+
+`age` ≥ 1.3 generates post-quantum keys (`AGE-SECRET-KEY-PQ-1…`) by default;
+reading them needs `sops` ≥ 3.12. Upgrade both together, or `init` writes a key
+`sops` cannot use.
 
 ## Running an instance inside Orca
 

@@ -151,6 +151,13 @@ cmd_init() {
 
     instance_home="$(ask 'INSTANCE_HOME (runtime state, outside the repo)' \
         "$HOME/.local/share/opencode-instances/$instance_name")"
+
+    # opencode derives the shared service port from the release channel (49374
+    # for "latest"), so every instance would fight over it. Default: derived
+    # from the name so two instances rarely clash, above the channel ports.
+    local service_port
+    service_port="$(ask 'SERVICE_PORT (background server port, must be unique per instance)' \
+        "$(( 50000 + $(printf '%s' "$instance_name" | cksum | cut -d' ' -f1) % 10000 ))")"
     keychain_service="$(ask 'KEYCHAIN_SERVICE (age key name in Keychain)' \
         "${instance_name}-opencode-age-key")"
 
@@ -172,6 +179,10 @@ OPENCODE_BIN="$opencode_bin"
 
 # Runtime state (sessions, DB, cache, logs) — outside this repo.
 INSTANCE_HOME="$instance_home"
+
+# Port for this instance's opencode background server. Must differ from every
+# other instance and from the default 49374.
+SERVICE_PORT="$service_port"
 
 # Corporate proxy. Empty PROXY_URL disables proxying.
 PROXY_URL="$proxy_url"
@@ -265,6 +276,18 @@ cmd_install() {
     if [ ! -x "$OPENCODE_BIN" ]; then
         err "OPENCODE_BIN not found or not executable: $OPENCODE_BIN"
         err "   Fix OPENCODE_BIN in instance.conf(.local)."
+    fi
+
+    # Each instance needs its own background server port; opencode otherwise
+    # picks one per release channel and instances collide on it.
+    if [ -n "${SERVICE_PORT:-}" ] && [ -x "$OPENCODE_BIN" ]; then
+        XDG_CONFIG_HOME="$CONFIG_DIR" \
+        XDG_DATA_HOME="$INSTANCE_HOME/data" \
+        XDG_CACHE_HOME="$INSTANCE_HOME/cache" \
+        XDG_STATE_HOME="$INSTANCE_HOME/state" \
+            "$OPENCODE_BIN" service set port "$SERVICE_PORT" >/dev/null \
+            || err "could not set service port $SERVICE_PORT"
+        info "Service port: $SERVICE_PORT"
     fi
 
     mkdir -p "$(dirname "$wrapper_path")"
