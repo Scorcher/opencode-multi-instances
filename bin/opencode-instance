@@ -231,10 +231,13 @@ creation_rules:
 EOF
 
     if [ ! -f "$config_dir/secrets.sops.env" ]; then
+        # --filename-override: sops matches .sops.yaml creation rules against the
+        # input path, which here is /dev/stdin and matches nothing.
         ( cd "$config_dir" \
-          && printf '' | SOPS_AGE_RECIPIENTS="$pub" \
-             sops encrypt --input-type dotenv --output-type dotenv /dev/stdin \
-             > secrets.sops.env )
+          && printf '' | sops encrypt --filename-override secrets.sops.env \
+             --input-type dotenv --output-type dotenv /dev/stdin \
+             > secrets.sops.env ) \
+          || { rm -f "$config_dir/secrets.sops.env"; die "sops failed to create secrets.sops.env"; }
         info "Created empty secrets.sops.env"
     fi
 
